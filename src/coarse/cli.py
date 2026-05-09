@@ -23,7 +23,7 @@ from coarse.config import (
 )
 from coarse.extraction import SUPPORTED_EXTENSIONS
 from coarse.models import CHEAP_MODELS, QUALITY_MODEL
-from coarse.pipeline import review_paper
+from coarse.pipeline import review_paper_with_client
 
 app = typer.Typer(
     name="coarse",
@@ -139,6 +139,11 @@ def review(
     eval_model: Optional[str] = typer.Option(
         None, "--eval-model", help=f"Model for quality evaluation (default: {QUALITY_MODEL})"
     ),
+    metrics_json: Optional[Path] = typer.Option(
+        None,
+        "--metrics-json",
+        help="Write cost/token/timing metrics for this run to the given JSON path.",
+    ),
 ) -> None:
     """Review a paper and write a markdown report."""
 
@@ -203,21 +208,25 @@ def review(
     # inside review_paper(), so wrapping the whole call in a live Rich status
     # makes the CLI look like it continued past confirmation when it is still
     # waiting on stdin. The non-interactive `--yes` path keeps the spinner.
+    import time as _time
+
+    _start = _time.perf_counter()
     if yes:
         with Status("Running review pipeline...", console=console):
-            review_obj, markdown, paper_text = review_paper(
+            review_obj, markdown, paper_text, llm_client = review_paper_with_client(
                 pdf_path=pdf,
                 model=resolved_model,
                 skip_cost_gate=yes,
                 config=config,
             )
     else:
-        review_obj, markdown, paper_text = review_paper(
+        review_obj, markdown, paper_text, llm_client = review_paper_with_client(
             pdf_path=pdf,
             model=resolved_model,
             skip_cost_gate=yes,
             config=config,
         )
+    _wall_seconds = _time.perf_counter() - _start
 
     out_path.write_text(markdown, encoding="utf-8")
     n_comments = len(review_obj.detailed_comments)
@@ -226,6 +235,26 @@ def review(
         f"[green]Review written to {out_path}[/green] "
         f"({n_issues} issues, {n_comments} detailed comments)"
     )
+
+    if metrics_json is not None:
+        import json
+        from datetime import timezone
+
+        metrics = {
+            "cost_usd": llm_client.cost_usd,
+            "input_tokens": llm_client.input_tokens,
+            "output_tokens": llm_client.output_tokens,
+            "total_tokens": llm_client.total_tokens,
+            "model": resolved_model,
+            "wall_seconds": _wall_seconds,
+            "paper_text_chars": len(paper_text.full_markdown),
+            "paper_text_token_estimate": paper_text.token_estimate,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "coarse_version": __version__,
+        }
+        metrics_json.parent.mkdir(parents=True, exist_ok=True)
+        metrics_json.write_text(json.dumps(metrics, indent=2))
+        console.print(f"[dim]Metrics written to {metrics_json}[/dim]")
 
     if eval_ref is not None:
         from coarse.llm import LLMClient

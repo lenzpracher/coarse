@@ -39,10 +39,31 @@ def _make_review() -> Review:
     )
 
 
+class _FakeLLMClient:
+    """Minimal stand-in for LLMClient exposing the cost/token counters the CLI reads."""
+
+    def __init__(
+        self,
+        cost_usd: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int = 0,
+    ) -> None:
+        self.cost_usd = cost_usd
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.total_tokens = total_tokens
+
+
 def _fake_review_paper(pdf_path, model=None, skip_cost_gate=False, config=None):
     from coarse.types import PaperText
 
-    return _make_review(), "# Test Paper\n", PaperText(full_markdown="", token_estimate=0)
+    return (
+        _make_review(),
+        "# Test Paper\n",
+        PaperText(full_markdown="", token_estimate=0),
+        _FakeLLMClient(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +79,7 @@ def test_review_command_invokes_pipeline(tmp_path):
     with (
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", _fake_review_paper),
+        patch("coarse.cli.review_paper_with_client", _fake_review_paper),
     ):
         result = runner.invoke(app, ["review", str(pdf), "--yes"])
 
@@ -79,7 +100,7 @@ def test_review_command_default_output_path(tmp_path, monkeypatch):
     with (
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", _fake_review_paper),
+        patch("coarse.cli.review_paper_with_client", _fake_review_paper),
     ):
         result = runner.invoke(app, ["review", str(pdf), "--yes"])
 
@@ -102,12 +123,17 @@ def test_review_command_custom_output_path(tmp_path):
     def fake(pdf_path, model=None, skip_cost_gate=False, config=None):
         from coarse.types import PaperText
 
-        return _make_review(), "# Custom Output\n", PaperText(full_markdown="", token_estimate=0)
+        return (
+            _make_review(),
+            "# Custom Output\n",
+            PaperText(full_markdown="", token_estimate=0),
+            _FakeLLMClient(),
+        )
 
     with (
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", fake),
+        patch("coarse.cli.review_paper_with_client", fake),
     ):
         result = runner.invoke(app, ["review", str(pdf), "--output", str(out), "--yes"])
 
@@ -132,12 +158,17 @@ def test_review_yes_flag_skips_cost_gate(tmp_path):
         captured["skip_cost_gate"] = skip_cost_gate
         from coarse.types import PaperText
 
-        return _make_review(), "# Test\n", PaperText(full_markdown="", token_estimate=0)
+        return (
+            _make_review(),
+            "# Test\n",
+            PaperText(full_markdown="", token_estimate=0),
+            _FakeLLMClient(),
+        )
 
     with (
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", fake),
+        patch("coarse.cli.review_paper_with_client", fake),
     ):
         result = runner.invoke(app, ["review", str(pdf), "--yes"])
 
@@ -293,7 +324,7 @@ def test_review_interactive_path_does_not_enter_status(tmp_path):
         patch("coarse.cli.Status", _FakeStatus),
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", _fake_review_paper),
+        patch("coarse.cli.review_paper_with_client", _fake_review_paper),
     ):
         result = runner.invoke(app, ["review", str(pdf)])
 
@@ -323,7 +354,7 @@ def test_review_yes_path_enters_status(tmp_path):
         patch("coarse.cli.Status", _FakeStatus),
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", _fake_review_paper),
+        patch("coarse.cli.review_paper_with_client", _fake_review_paper),
     ):
         result = runner.invoke(app, ["review", str(pdf), "--yes"])
 
@@ -361,7 +392,7 @@ def test_review_eval_flag_saves_quality_report(tmp_path):
     with (
         patch("coarse.cli.resolve_api_key", return_value="sk-test"),
         patch("coarse.cli.load_config", return_value=CoarseConfig()),
-        patch("coarse.cli.review_paper", _fake_review_paper),
+        patch("coarse.cli.review_paper_with_client", _fake_review_paper),
         patch("coarse.quality.evaluate_review", return_value=mock_report),
         patch("coarse.quality.save_quality_report", fake_save),
     ):
@@ -432,3 +463,57 @@ def test_install_skills_no_replacement_notice_on_first_install(tmp_path: Path, m
 
     assert result.exit_code == 0, result.output
     assert "replaced" not in result.output
+
+
+# ---------------------------------------------------------------------------
+# test_review_metrics_json_flag_writes_metrics
+# ---------------------------------------------------------------------------
+
+
+def test_review_metrics_json_flag_writes_metrics(tmp_path):
+    """--metrics-json writes cost/token/timing metrics to the given path."""
+    import json
+
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    metrics_path = tmp_path / "metrics" / "run.json"  # also verify parent is created
+
+    def fake(pdf_path, model=None, skip_cost_gate=False, config=None):
+        from coarse.types import PaperText
+
+        return (
+            _make_review(),
+            "# Test\n",
+            PaperText(full_markdown="hello world", token_estimate=3),
+            _FakeLLMClient(
+                cost_usd=0.4567,
+                input_tokens=1234,
+                output_tokens=567,
+                total_tokens=1801,
+            ),
+        )
+
+    with (
+        patch("coarse.cli.resolve_api_key", return_value="sk-test"),
+        patch("coarse.cli.load_config", return_value=CoarseConfig()),
+        patch("coarse.cli.review_paper_with_client", fake),
+    ):
+        result = runner.invoke(
+            app,
+            ["review", str(pdf), "--yes", "--metrics-json", str(metrics_path)],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert metrics_path.exists()
+
+    m = json.loads(metrics_path.read_text())
+    assert m["cost_usd"] == 0.4567
+    assert m["input_tokens"] == 1234
+    assert m["output_tokens"] == 567
+    assert m["total_tokens"] == 1801
+    assert m["paper_text_chars"] == len("hello world")
+    assert m["paper_text_token_estimate"] == 3
+    assert isinstance(m["wall_seconds"], (int, float)) and m["wall_seconds"] >= 0
+    assert m["coarse_version"] == coarse.__version__
+    assert "timestamp_utc" in m
+    assert "model" in m

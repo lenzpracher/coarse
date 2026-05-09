@@ -396,6 +396,9 @@ class LLMClient:
             else None
         )
         self._cost_usd: float = 0.0
+        self._input_tokens: int = 0
+        self._output_tokens: int = 0
+        self._total_tokens: int = 0
         self._lock = threading.Lock()
         self._is_reasoning = is_reasoning_model(self._model)
         # Resolve the API key eagerly and stash it so every call can pass
@@ -537,20 +540,7 @@ class LLMClient:
                     timeout,
                     call_kwargs,
                 )
-        try:
-            # Pass model=self._model explicitly so completion_cost uses the
-            # ID we registered in _CUSTOM_MODEL_INFO instead of whatever
-            # concrete version the provider stamped onto the response.
-            # OpenRouter maps aliases like ``qwen/qwen3.5-plus-02-15`` to
-            # date-stamped versions (e.g. ``qwen/qwen3.5-plus-20260216``)
-            # which aren't in litellm's registry, so the default cost
-            # lookup raises ``This model isn't mapped yet``.
-            cost = litellm.completion_cost(completion_response=completion, model=self._model)
-            if cost is not None:
-                with self._lock:
-                    self._cost_usd += cost
-        except Exception:
-            logger.debug("Cost tracking failed for model %s", self._model, exc_info=True)
+        self._accumulate_usage(completion)
         return response
 
     def complete_text(
@@ -586,13 +576,7 @@ class LLMClient:
             timeout=timeout,
             **call_kwargs,
         )
-        try:
-            cost = litellm.completion_cost(completion_response=response, model=self._model)
-            if cost is not None:
-                with self._lock:
-                    self._cost_usd += cost
-        except Exception:
-            logger.debug("Cost tracking failed for model %s", self._model, exc_info=True)
+        self._accumulate_usage(response)
 
         content = response.choices[0].message.content
         if not content or not content.strip():
@@ -604,6 +588,41 @@ class LLMClient:
         with self._lock:
             self._cost_usd += cost_usd
 
+    def add_tokens(self, input_tokens: int, output_tokens: int) -> None:
+        """Register external token usage (e.g. from a direct litellm.completion call)."""
+        with self._lock:
+            self._input_tokens += input_tokens
+            self._output_tokens += output_tokens
+            self._total_tokens += input_tokens + output_tokens
+
+    def _accumulate_usage(self, completion: object) -> None:
+        """Pull cost + token usage off a completion response; never raises."""
+        try:
+            # Pass model=self._model explicitly so completion_cost uses the
+            # ID we registered in _CUSTOM_MODEL_INFO instead of whatever
+            # concrete version the provider stamped onto the response.
+            cost = litellm.completion_cost(completion_response=completion, model=self._model)
+        except Exception:
+            cost = None
+            logger.debug("Cost tracking failed for model %s", self._model, exc_info=True)
+
+        usage = getattr(completion, "usage", None)
+        ptok = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        ctok = getattr(usage, "completion_tokens", None) if usage is not None else None
+        ttok = getattr(usage, "total_tokens", None) if usage is not None else None
+
+        with self._lock:
+            if cost is not None:
+                self._cost_usd += cost
+            if isinstance(ptok, int):
+                self._input_tokens += ptok
+            if isinstance(ctok, int):
+                self._output_tokens += ctok
+            if isinstance(ttok, int):
+                self._total_tokens += ttok
+            elif isinstance(ptok, int) and isinstance(ctok, int):
+                self._total_tokens += ptok + ctok
+
     @property
     def model(self) -> str:
         """The resolved model ID for this client."""
@@ -613,6 +632,21 @@ class LLMClient:
     def cost_usd(self) -> float:
         """Total USD spent across all complete() calls this session."""
         return self._cost_usd
+
+    @property
+    def input_tokens(self) -> int:
+        """Total prompt tokens across all complete() calls this session."""
+        return self._input_tokens
+
+    @property
+    def output_tokens(self) -> int:
+        """Total completion tokens across all complete() calls this session."""
+        return self._output_tokens
+
+    @property
+    def total_tokens(self) -> int:
+        """Total tokens (input + output) across all complete() calls this session."""
+        return self._total_tokens
 
     @property
     def is_reasoning(self) -> bool:

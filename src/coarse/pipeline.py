@@ -240,6 +240,28 @@ def review_paper(
     config: CoarseConfig | None = None,
     author_notes: str | None = None,
 ) -> tuple[Review, str, PaperText]:
+    """Public API (backwards compatible): drops the client from the tuple.
+
+    Use ``review_paper_with_client`` if you need the ``LLMClient`` instance
+    for cost/token accounting after the run.
+    """
+    review, markdown, paper_text, _client = review_paper_with_client(
+        pdf_path=pdf_path,
+        model=model,
+        skip_cost_gate=skip_cost_gate,
+        config=config,
+        author_notes=author_notes,
+    )
+    return review, markdown, paper_text
+
+
+def review_paper_with_client(
+    pdf_path: str | Path,
+    model: str | None = None,
+    skip_cost_gate: bool = False,
+    config: CoarseConfig | None = None,
+    author_notes: str | None = None,
+) -> tuple[Review, str, PaperText, LLMClient]:
     """Full pipeline orchestrator.
 
     Accepts any supported file format (PDF, TXT, MD, DOCX, TEX, HTML, EPUB).
@@ -494,4 +516,4 @@ def review_paper(
     )
 
     markdown = render_review(review)
-    return review, markdown, paper_text
+    return review, markdown, paper_text, client
